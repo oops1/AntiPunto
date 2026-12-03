@@ -172,10 +172,19 @@ impl Lists {
 
 /// Добавить программу в programs.txt.
 pub fn add_program(name: &str) -> std::io::Result<()> {
-    use std::io::Write;
     ensure_files();
-    let mut f = std::fs::OpenOptions::new().append(true).open(path(PROGRAMS))?;
-    writeln!(f, "{name}")
+    append_line(&path(PROGRAMS), name)
+}
+
+/// Дописать строку; файл после правки руками мог кончаться без перевода строки.
+fn append_line(p: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let glued = std::fs::read(p).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'));
+    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(p)?;
+    if glued {
+        writeln!(f)?;
+    }
+    writeln!(f, "{line}")
 }
 
 #[cfg(test)]
@@ -188,6 +197,15 @@ mod tests {
         assert_eq!(super::program("Code.exe = раскладка"), ("code.exe".into(), Mode::Layout));
         assert_eq!(super::program("far.exe=layout"), ("far.exe".into(), Mode::Layout));
         assert_eq!(super::program("x.exe = выкл"), ("x.exe".into(), Mode::Off));
+    }
+
+    #[test]
+    fn append_after_missing_newline() {
+        let p = std::env::temp_dir().join("antipunto-test-programs.txt");
+        std::fs::write(&p, "# шапка\nputty.exe").unwrap();
+        super::append_line(&p, "chrome.exe").unwrap();
+        super::append_line(&p, "far.exe").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "# шапка\nputty.exe\nchrome.exe\nfar.exe\n");
     }
 
     #[test]

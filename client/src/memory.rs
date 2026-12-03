@@ -54,12 +54,20 @@ impl Memory {
         {
             *n -= 1;
             self.dirty = true;
+            self.flush();
         }
     }
 
-    /// Не чаще раза в минуту: tmp + переименование, чтобы не потерять файл на полпути.
+    /// Не чаще раза в минуту.
     fn flush(&mut self) {
-        if !self.dirty || self.saved.elapsed() < SAVE_EVERY {
+        if self.saved.elapsed() >= SAVE_EVERY {
+            self.save();
+        }
+    }
+
+    /// Записать сейчас: tmp + переименование, чтобы не потерять файл на полпути.
+    pub fn save(&mut self) {
+        if !self.dirty {
             return;
         }
         let mut rows: Vec<(&String, &u32)> = self.counts.iter().collect();

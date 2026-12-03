@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::hook::{ENABLED, Event, SENDER, foreground_layout};
+use crate::hook::{ENABLED, Event, QUIT_DONE, SENDER, foreground_layout};
 use crate::keymap::{EN, RU};
 use crate::worker::LAST_APP;
 use crate::{autostart, lists, popup, settings, update};
@@ -303,6 +303,18 @@ fn control(hwnd: HWND, what: usize) {
     }
 }
 
+/// Перед выходом: рабочий поток записывает счётчики и свои слова; ждём недолго.
+fn shutdown_worker() {
+    let Some(tx) = SENDER.get() else { return };
+    if QUIT_DONE.load(SeqCst) || tx.send(Event::Quit).is_err() {
+        return;
+    }
+    let t = std::time::Instant::now();
+    while !QUIT_DONE.load(SeqCst) && t.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn toggle(hwnd: HWND) {
     let on = !ENABLED.fetch_xor(true, SeqCst);
     // пока было выключено, буфер устарел
@@ -367,6 +379,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_FENCE => LRESULT(0),
+            // завершение Windows или установщик: цикл сообщений до конца может не дойти
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    shutdown_worker();
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid(hwnd));
                 PostQuitMessage(0);
@@ -438,5 +457,6 @@ pub fn run(auto_update_check: bool) {
             DispatchMessageW(&msg);
         }
         MAIN_HWND.store(0, SeqCst);
+        shutdown_worker();
     }
 }

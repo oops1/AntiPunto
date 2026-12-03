@@ -27,6 +27,8 @@ pub static CORRECTING: AtomicBool = AtomicBool::new(false);
 pub static HAS_WORD: AtomicBool = AtomicBool::new(false);
 /// Только что была автоправка: голый Backspace её отменит.
 pub static UNDO_READY: AtomicBool = AtomicBool::new(false);
+/// Рабочий поток записал всё перед выходом.
+pub static QUIT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Key {
@@ -70,6 +72,8 @@ pub enum Event {
     LmUnload,
     /// Фоновая загрузка языковой модели закончилась.
     LmReady,
+    /// Программа завершается: записать счётчики и свои слова.
+    Quit,
 }
 
 pub fn is_modifier(vk: u16) -> bool {

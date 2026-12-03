@@ -56,5 +56,5 @@ if __name__ == "__main__":
                         ok = bool(t) and fix.replace("ё", "е") == t.replace("ё", "е")
                         good += ok
                         bad += not ok
-                        late += stage == "2"
+                        late += stage != "1"
                 print(f"  {name}: случаев {total}, ошибок {errors} | верных правок {good}, плохих {bad}, из них после следующего слова {late}")

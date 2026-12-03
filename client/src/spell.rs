@@ -1,6 +1,8 @@
 //! Орфография: словарь, кандидаты (как train/spell_common.py), ранжировщик.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::lm::Lm;
 use crate::ov::Model;
@@ -65,6 +67,18 @@ fn fnv_skip(s: &[char], skip: usize) -> u32 {
 
 fn fnv(s: &[char]) -> u32 {
     fnv_skip(s, usize::MAX)
+}
+
+/// Формы жаргона (train/spell_jargon.py --client): намеренная лексика.
+const OWN_RU: &str = include_str!("jargon_ru.txt");
+/// Отложенную правку от этой уверенности стоит проверить ещё раз, когда справа прибавится текст.
+pub const FAR_MIN_P: f32 = 0.5;
+
+/// Слово из списка жаргона («коммить», «запушь»): его не правим и вариантов не предлагаем.
+pub fn own(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = SET.get_or_init(|| OWN_RU.lines().map(str::trim).filter(|l| !l.is_empty()).collect());
+    set.contains(word) || (word.contains('ё') && set.contains(word.replace('ё', "е").as_str()))
 }
 
 /// Набрано «-тся», а среди кандидатов «-ться» (или наоборот).
@@ -451,6 +465,9 @@ impl Speller {
     /// Все варианты с вероятностями; None — не спрашивали (известное слово вне словаря).
     /// right — текст справа от слова: его видит только языковая модель.
     pub fn rank(&mut self, ctx: &str, typed: &str, right: &str, ru: bool) -> Result<Option<Ranked>, String> {
+        if ru && own(typed) {
+            return Ok(None);
+        }
         // поля по отдельности: модель занимаем мутабельно
         let d = if ru { &self.ru } else { &self.en };
         let in_dict = d.contains(typed);
@@ -552,6 +569,17 @@ mod tests {
         // обычный порог для той же части строже
         let sih: Vec<char> = "сих".chars().collect();
         assert!(ru.part_ok(&sih, 7247, true) && !ru.part_ok(&sih, 7247, false));
+    }
+
+    #[test]
+    fn jargon_is_own() {
+        for w in ["коммить", "закоммить", "запушь", "пушь", "клод", "логи", "апи", "смотрешку"]
+        {
+            assert!(own(w), "{w}");
+        }
+        for w in ["кормить", "задча", "привет", "деа"] {
+            assert!(!own(w), "{w}");
+        }
     }
 
     #[test]

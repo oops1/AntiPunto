@@ -39,6 +39,8 @@ pub struct Key {
     /// Shift и Caps Lock в момент нажатия: от них регистр буквы.
     pub shift: bool,
     pub caps: bool,
+    /// Зажат Ctrl, Alt или Win: это команда, а не текст.
+    pub command: bool,
     /// Проглочено хуком: воспроизвести после правки.
     pub deferred: bool,
     /// Enter/Tab проглочен до проверки слова.
@@ -149,6 +151,7 @@ pub unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
                         hwnd: hwnd.0 as isize,
                         shift: held(VK_SHIFT),
                         caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0,
+                        command: [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(held),
                         deferred,
                         boundary,
                         undo,

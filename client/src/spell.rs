@@ -28,6 +28,8 @@ const LM_DICT_WEIGHT: f32 = 0.75;
 const LM_DICT_THRESHOLD: f32 = 0.99;
 /// Словарное слово, в котором ранжировщик уверен, языковой моделью не проверяем.
 const LM_DICT_GATE: f32 = 0.9;
+/// Столько сбоев языковой модели подряд — и её пора выгрузить.
+pub const LM_MAX_ERRORS: u32 = 3;
 
 fn char_id(c: char) -> i32 {
     CHARS.chars().position(|x| x == c).map_or(UNK, |i| i as i32 + 3)
@@ -374,7 +376,12 @@ impl Known {
         }
         let k = u32::from_le_bytes(b[4..8].try_into().unwrap());
         let m = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        Ok(Known { k, m, bits: b[16..].to_vec() })
+        let bits = b[16..].to_vec();
+        // обрезанный файл: contains вышел бы за границы
+        if k == 0 || m == 0 || (bits.len() as u64) * 8 < m {
+            return Err(format!("{}: фильтр Блума повреждён", path.display()));
+        }
+        Ok(Known { k, m, bits })
     }
 
     pub fn contains(&self, w: &str) -> bool {
@@ -442,11 +449,14 @@ pub struct Speller {
     pub dict_threshold: f32,
     /// Необязательная языковая модель: учитывает текст вокруг слова.
     pub lm: Option<Lm>,
+    /// Сбои языковой модели подряд и текст последнего.
+    pub lm_errors: u32,
+    pub lm_error: Option<String>,
 }
 
 impl Speller {
     pub fn new(ru: Dict, en: Dict, known: Option<Known>, model: Model, threshold: f32, dict_threshold: f32) -> Speller {
-        Speller { ru, en, known, model, threshold, dict_threshold, lm: None }
+        Speller { ru, en, known, model, threshold, dict_threshold, lm: None, lm_errors: 0, lm_error: None }
     }
 
     pub fn dict(&self, ru: bool) -> &Dict {
@@ -486,12 +496,22 @@ impl Speller {
         if ru
             && (!in_dict || probs[0] < LM_DICT_GATE || pair)
             && let Some(lm) = self.lm.as_mut()
-            && let Some(sc) = lm.score(ctx, &opts, right)?
         {
-            let w = if in_dict { LM_DICT_WEIGHT } else { LM_WEIGHT };
-            let z: Vec<f32> = probs.iter().zip(&sc).map(|(p, s)| p.max(1e-30).ln() + w * s).collect();
-            probs = softmax(&z);
-            mixed = true;
+            match lm.score(ctx, &opts, right) {
+                Ok(Some(sc)) => {
+                    let w = if in_dict { LM_DICT_WEIGHT } else { LM_WEIGHT };
+                    let z: Vec<f32> = probs.iter().zip(&sc).map(|(p, s)| p.max(1e-30).ln() + w * s).collect();
+                    probs = softmax(&z);
+                    mixed = true;
+                    self.lm_errors = 0;
+                }
+                Ok(None) => self.lm_errors = 0,
+                // сбой модели: слово решает один ранжировщик
+                Err(e) => {
+                    self.lm_errors += 1;
+                    self.lm_error = Some(e);
+                }
+            }
         }
         let mut items: Vec<(String, f32)> = opts.iter().zip(&probs).map(|(o, p)| (o.to_string(), *p)).collect();
         // устойчивая: при равенстве выигрывает «оставить», как раньше
@@ -569,6 +589,23 @@ mod tests {
         // обычный порог для той же части строже
         let sih: Vec<char> = "сих".chars().collect();
         assert!(ru.part_ok(&sih, 7247, true) && !ru.part_ok(&sih, 7247, false));
+    }
+
+    #[test]
+    fn truncated_bloom_is_rejected() {
+        let dir = std::env::temp_dir();
+        let file = |name: &str, bits: usize| {
+            let p = dir.join(name);
+            let mut b = b"APBL".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(1000u64.to_le_bytes());
+            b.extend(vec![0u8; bits]);
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        assert!(Known::load(&file("antipunto-test-bloom-short", 10)).is_err());
+        let k = Known::load(&file("antipunto-test-bloom-ok", 125)).unwrap();
+        assert!(!k.contains("слово"));
     }
 
     #[test]

@@ -28,14 +28,37 @@ type Free = unsafe extern "C" fn(*mut c_void);
 type ErrInfo = unsafe extern "C" fn(Status) -> *const c_char;
 type LastErr = unsafe extern "C" fn() -> *const c_char;
 
+/// Ядро OpenVINO: своё у каждой модели (общее на процесс памяти не экономит — замерено).
+struct Core {
+    lib: Library,
+    core: *mut c_void,
+    free: Symbol<Free>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.core) }
+    }
+}
+
+fn core(ov_dir: &Path) -> Result<Core, String> {
+    let lib = unsafe { Library::load_with_flags(ov_dir.join("openvino_c.dll"), LOAD_WITH_ALTERED_SEARCH_PATH) }
+        .map_err(|e| format!("openvino_c.dll: {e}"))?;
+    unsafe {
+        let create: Symbol<CoreCreate> = lib.get(b"ov_core_create\0").map_err(|e| e.to_string())?;
+        let free: Symbol<Free> = lib.get(b"ov_core_free\0").map_err(|e| e.to_string())?;
+        let mut core = null_mut();
+        check(&lib, create(&mut core), "ov_core_create")?;
+        Ok(Core { lib, core, free })
+    }
+}
+
 pub struct Model {
-    _lib: Library,
+    core: Core,
     infer: Symbol<Infer>,
     tensor_free: Symbol<Free>,
     request_free: Symbol<Free>,
     compiled_free: Symbol<Free>,
-    core_free: Symbol<Free>,
-    core: *mut c_void,
     compiled: *mut c_void,
     request: *mut c_void,
     tensors: Vec<*mut c_void>,
@@ -83,31 +106,38 @@ impl Model {
         input_lens: &[usize],
         output_len: usize,
     ) -> Result<Model, String> {
-        let lib = unsafe { Library::load_with_flags(ov_dir.join("openvino_c.dll"), LOAD_WITH_ALTERED_SEARCH_PATH) }
-            .map_err(|e| format!("openvino_c.dll: {e}"))?;
+        let core = core(ov_dir)?;
+        let lib = &core.lib;
         unsafe {
-            let core_create: Symbol<CoreCreate> = lib.get(b"ov_core_create\0").map_err(|e| e.to_string())?;
+            let sym = |e: libloading::Error| e.to_string();
             let compile: Symbol<CompileFromFile> =
-                lib.get(b"ov_core_compile_model_from_file_unicode_props\0").map_err(|e| e.to_string())?;
+                lib.get(b"ov_core_compile_model_from_file_unicode_props\0").map_err(sym)?;
             let create_req: Symbol<CreateRequest> =
-                lib.get(b"ov_compiled_model_create_infer_request\0").map_err(|e| e.to_string())?;
-            let get_in: Symbol<GetTensor> =
-                lib.get(b"ov_infer_request_get_input_tensor_by_index\0").map_err(|e| e.to_string())?;
-            let get_out: Symbol<GetTensor> =
-                lib.get(b"ov_infer_request_get_output_tensor_by_index\0").map_err(|e| e.to_string())?;
-            let data: Symbol<TensorData> = lib.get(b"ov_tensor_data\0").map_err(|e| e.to_string())?;
-            let size: Symbol<TensorSize> = lib.get(b"ov_tensor_get_byte_size\0").map_err(|e| e.to_string())?;
-
-            let mut core = null_mut();
-            check(&lib, core_create(&mut core), "ov_core_create")?;
+                lib.get(b"ov_compiled_model_create_infer_request\0").map_err(sym)?;
+            let get_in: Symbol<GetTensor> = lib.get(b"ov_infer_request_get_input_tensor_by_index\0").map_err(sym)?;
+            let get_out: Symbol<GetTensor> = lib.get(b"ov_infer_request_get_output_tensor_by_index\0").map_err(sym)?;
+            let data: Symbol<TensorData> = lib.get(b"ov_tensor_data\0").map_err(sym)?;
+            let size: Symbol<TensorSize> = lib.get(b"ov_tensor_get_byte_size\0").map_err(sym)?;
+            // модель собираем сразу: при ошибке на полпути Drop освободит уже созданное
+            let mut m = Model {
+                infer: lib.get(b"ov_infer_request_infer\0").map_err(sym)?,
+                tensor_free: lib.get(b"ov_tensor_free\0").map_err(sym)?,
+                request_free: lib.get(b"ov_infer_request_free\0").map_err(sym)?,
+                compiled_free: lib.get(b"ov_compiled_model_free\0").map_err(sym)?,
+                core,
+                compiled: null_mut(),
+                request: null_mut(),
+                tensors: Vec::new(),
+                inputs: Vec::new(),
+                out: (std::ptr::null(), 0),
+                device: String::new(),
+            };
 
             let wpath: Vec<u16> = model.as_os_str().encode_wide().chain([0]).collect();
-            let cache = CString::new(cache_dir.to_string_lossy().as_bytes()).unwrap();
-            let mut compiled = null_mut();
-            let mut device = String::new();
+            let cache = CString::new(cache_dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
             let mut errors = Vec::new();
             for dev in devices {
-                let d = CString::new(*dev).unwrap();
+                let d = CString::new(*dev).map_err(|e| e.to_string())?;
                 let mut props = vec![
                     Property { key: c"CACHE_DIR".as_ptr(), value: cache.as_ptr().cast() },
                     Property { key: c"PERFORMANCE_HINT".as_ptr(), value: c"LATENCY".as_ptr().cast() },
@@ -116,60 +146,42 @@ impl Model {
                 if *dev == "CPU" {
                     props.push(Property { key: c"INFERENCE_PRECISION_HINT".as_ptr(), value: c"f32".as_ptr().cast() });
                 }
-                match check(
-                    &lib,
-                    compile(core, wpath.as_ptr(), d.as_ptr(), props.len(), props.as_ptr(), &mut compiled),
-                    dev,
-                ) {
+                let st = compile(m.core.core, wpath.as_ptr(), d.as_ptr(), props.len(), props.as_ptr(), &mut m.compiled);
+                match check(&m.core.lib, st, dev) {
                     Ok(()) => {
-                        device = dev.to_string();
+                        m.device = dev.to_string();
                         break;
                     }
                     Err(e) => errors.push(e),
                 }
             }
-            if compiled.is_null() {
+            if m.compiled.is_null() {
                 return Err(errors.join("; "));
             }
 
-            let mut request = null_mut();
-            check(&lib, create_req(compiled, &mut request), "create_infer_request")?;
-            let mut tensors = Vec::new();
+            check(&m.core.lib, create_req(m.compiled, &mut m.request), "create_infer_request")?;
             let mut ptrs = Vec::new();
             let lens: Vec<usize> = input_lens.iter().copied().chain([output_len]).collect();
             for (i, &len) in lens.iter().enumerate() {
                 let mut t = null_mut();
                 if i < input_lens.len() {
-                    check(&lib, get_in(request, i, &mut t), "input")?;
+                    check(&m.core.lib, get_in(m.request, i, &mut t), "input")?;
                 } else {
-                    check(&lib, get_out(request, 0, &mut t), "output")?;
+                    check(&m.core.lib, get_out(m.request, 0, &mut t), "output")?;
                 }
-                tensors.push(t);
+                m.tensors.push(t);
                 let mut n = 0usize;
-                check(&lib, size(t, &mut n), "byte_size")?;
+                check(&m.core.lib, size(t, &mut n), "byte_size")?;
                 if n != len * 4 {
                     return Err(format!("тензор {i}: {n} байт, ожидалось {}", len * 4));
                 }
                 let mut p = null_mut();
-                check(&lib, data(t, &mut p), "tensor_data")?;
+                check(&m.core.lib, data(t, &mut p), "tensor_data")?;
                 ptrs.push(p);
             }
+            m.inputs = input_lens.iter().zip(&ptrs).map(|(&n, p)| (p.cast(), n)).collect();
+            m.out = (ptrs[input_lens.len()].cast(), output_len);
 
-            let mut m = Model {
-                infer: lib.get(b"ov_infer_request_infer\0").map_err(|e| e.to_string())?,
-                tensor_free: lib.get(b"ov_tensor_free\0").map_err(|e| e.to_string())?,
-                request_free: lib.get(b"ov_infer_request_free\0").map_err(|e| e.to_string())?,
-                compiled_free: lib.get(b"ov_compiled_model_free\0").map_err(|e| e.to_string())?,
-                core_free: lib.get(b"ov_core_free\0").map_err(|e| e.to_string())?,
-                _lib: lib,
-                core,
-                compiled,
-                request,
-                tensors,
-                inputs: input_lens.iter().zip(&ptrs).map(|(&n, p)| (p.cast(), n)).collect(),
-                out: (ptrs[input_lens.len()].cast(), output_len),
-                device,
-            };
             // прогрев: первый прогон на NPU медленный
             let zeros: Vec<Vec<i32>> = input_lens.iter().map(|&n| vec![0; n]).collect();
             let refs: Vec<&[i32]> = zeros.iter().map(Vec::as_slice).collect();
@@ -187,7 +199,7 @@ impl Model {
             for (&(p, n), src) in self.inputs.iter().zip(ins) {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), p, n.min(src.len()));
             }
-            check(&self._lib, (self.infer)(self.request), "infer")?;
+            check(&self.core.lib, (self.infer)(self.request), "infer")?;
             std::ptr::copy_nonoverlapping(self.out.0, out.as_mut_ptr(), self.out.1.min(out.len()));
             Ok(())
         }
@@ -207,9 +219,12 @@ impl Drop for Model {
             for &t in &self.tensors {
                 (self.tensor_free)(t);
             }
-            (self.request_free)(self.request);
-            (self.compiled_free)(self.compiled);
-            (self.core_free)(self.core);
+            if !self.request.is_null() {
+                (self.request_free)(self.request);
+            }
+            if !self.compiled.is_null() {
+                (self.compiled_free)(self.compiled);
+            }
         }
     }
 }

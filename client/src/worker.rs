@@ -16,7 +16,7 @@ use windows::core::PWSTR;
 
 use crate::engine::{Buffer, Ch, Plan};
 use crate::focus::Focus;
-use crate::hook::{CORRECTING, Event, HAS_WORD, Key, UNDO_READY, is_modifier};
+use crate::hook::{CORRECTING, Event, HAS_WORD, Key, QUIT_DONE, UNDO_READY, is_modifier};
 use crate::keymap::{KEYMAP, OTHER, SPACE};
 use crate::lists::{self, Lists, Mode};
 use crate::lm::Lm;
@@ -192,7 +192,9 @@ impl Worker {
                 return;
             }
             Event::Key(k) => k,
-            Event::Flush | Event::ResetStats | Event::Models | Event::LmUnload | Event::LmReady => return,
+            Event::Flush | Event::ResetStats | Event::Models | Event::LmUnload | Event::LmReady | Event::Quit => {
+                return;
+            }
         };
         if is_modifier(k.vk) {
             if self.modifier(&k) && !self.excluded {
@@ -299,6 +301,18 @@ impl Worker {
     /// Языковая модель: подключить, когда готова; отпустить, когда выключена или удаляется.
     fn ensure_lm(&mut self) {
         let Some(sp) = self.speller.as_mut() else { return };
+        if sp.lm.is_some() && sp.lm_errors >= crate::spell::LM_MAX_ERRORS {
+            // модель сбоит на каждом слове: дальше работает один ранжировщик
+            sp.lm = None;
+            sp.lm_errors = 0;
+            self.lm_failed = true;
+            let e = sp.lm_error.take().unwrap_or_default();
+            set_status(format!("{}; языковая модель отключена после сбоев: {e}", self.status));
+            if self.cfg.debug {
+                println!("языковая модель отключена после сбоев: {e}");
+            }
+            return;
+        }
         if !settings::LM.load(SeqCst) || self.lm_hold {
             if sp.lm.take().is_some() {
                 set_status(self.status.clone());
@@ -455,11 +469,15 @@ impl Worker {
         })
     }
 
-    /// Правка словом другой длины: сдвинуть строки вариантов правее неё.
-    fn shift_offers(&mut self, from: usize, delta: isize) {
+    /// Правка словом другой длины: сдвинуть всё, что помнит позиции правее неё.
+    fn shift_marks(&mut self, from: usize, delta: isize) {
         for x in self.offers.iter_mut().filter(|x| x.a >= from) {
             x.a = (x.a as isize + delta) as usize;
             x.b = (x.b as isize + delta) as usize;
+        }
+        for r in [self.recheck.as_mut(), self.far.as_mut()].into_iter().flatten().filter(|r| r.a >= from) {
+            r.a = (r.a as isize + delta) as usize;
+            r.b = (r.b as isize + delta) as usize;
         }
     }
 
@@ -570,7 +588,7 @@ impl Worker {
                     println!("вариант {}: «{}» → «{word}»", i + 1, o.text);
                 }
                 let delta = self.buf.chars.len() as isize - before.chars.len() as isize;
-                self.shift_offers(o.a + 1, delta);
+                self.shift_marks(o.a + 1, delta);
                 self.undo =
                     Some(Undo { before: before.clone(), text, old, old_lay: before.chars[o.a].lay, word: None });
                 UNDO_READY.store(true, SeqCst);
@@ -843,7 +861,7 @@ impl Worker {
                     self.memory.unhit(w);
                 }
                 let delta = new.chars().count() as isize - (*b - *a) as isize;
-                self.shift_offers(*b, delta);
+                self.shift_marks(*b, delta);
                 if let Some(o) = offer.as_mut()
                     && o.0 >= *b
                 {
@@ -901,7 +919,12 @@ pub fn run(cfg: Config, rx: Receiver<Event>) {
         Ok(m) => m,
         Err(e) => {
             set_status(format!("модель не загружена: {e}"));
-            while rx.recv().is_ok() {}
+            while let Ok(ev) = rx.recv() {
+                if matches!(ev, Event::Quit) {
+                    break;
+                }
+            }
+            QUIT_DONE.store(true, SeqCst);
             return;
         }
     };
@@ -973,6 +996,12 @@ pub fn run(cfg: Config, rx: Receiver<Event>) {
                 w.ensure_lm();
             }
             Event::LmReady => w.ensure_lm(),
+            Event::Quit => {
+                saver.force(&w.stats);
+                w.memory.save();
+                QUIT_DONE.store(true, SeqCst);
+                return;
+            }
             ev => w.handle(ev, &rx, &mut pending),
         }
         if w.sync_offers() {

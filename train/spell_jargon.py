@@ -15,6 +15,8 @@ SRC = Path(__file__).parent / "jargon_ru.txt"
 
 
 def forms(morph, lemma: str, pos: str, like: str | None) -> set[str]:
+    if like == "-":
+        return {lemma}  # несклоняемое
     if like:
         p = next((p for p in morph.parse(like) if p.tag.POS == pos), None)
         if p is None:
@@ -55,5 +57,16 @@ def add(path: Path = paths.ROOT / "spell" / "ru.tsv") -> int:
     return len(new)
 
 
+def client_file() -> int:
+    """Формы жаргона для клиента: намеренная лексика, её программа не правит (client/src/jargon_ru.txt)."""
+    out = Path(__file__).resolve().parent.parent / "client" / "src" / "jargon_ru.txt"
+    ws = sorted({w.replace("ё", "е") for w in words() if len(w) > 1})
+    out.write_text("\n".join(ws) + "\n", encoding="utf-8", newline="\n")
+    return len(ws)
+
+
 if __name__ == "__main__":
-    print(f"добавлено форм: {add()}", file=sys.stderr)
+    if sys.argv[1:] == ["--client"]:
+        print(f"форм для клиента: {client_file()}", file=sys.stderr)
+    else:
+        print(f"добавлено форм: {add()}", file=sys.stderr)

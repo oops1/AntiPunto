@@ -178,6 +178,26 @@ fn attach_lm(c: &Config, sp: &mut spell::Speller) {
 
 /// Решения клиента для файла «слово⇥слева⇥справа»: правка, стадия (1 — на границе слова, 2 — после следующего)
 /// и уверенность. Для сверки с расчётом (train/lm_client_eval.py).
+/// Начало строки по k-е слово включительно (с пробелом после него, если он есть).
+fn first_words(s: &str, k: usize) -> &str {
+    let (mut words, mut inside) = (0, false);
+    for (i, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if inside && words == k {
+                return &s[..i + ch.len_utf8()];
+            }
+            inside = false;
+        } else if !inside {
+            inside = true;
+            words += 1;
+            if words > k {
+                return &s[..i];
+            }
+        }
+    }
+    s
+}
+
 fn ranktest(c: &Config, path: &str) -> Result<(), String> {
     let mut sp = load_speller(c)?;
     attach_lm(c, &mut sp);
@@ -201,14 +221,19 @@ fn ranktest(c: &Config, path: &str) -> Result<(), String> {
             let (w, p) = &r.items[0];
             if !short && w != word && *p >= sp.threshold_for(r.in_dict, r.lm) {
                 (out, stage, conf) = (w.clone(), 1, *p);
-            } else if sp.lm.is_some()
-                && ru
-                && !right.trim().is_empty()
-                && let Some(r) = sp.rank(ctx, word, right, ru)?.filter(|r| r.lm)
-            {
-                let (w, p) = &r.items[0];
-                if w != word && *p >= sp.threshold_for(r.in_dict, true) {
-                    (out, stage, conf) = (w.clone(), 2, *p);
+            } else if sp.lm.is_some() && ru && !right.trim().is_empty() {
+                // как в резиденте: после следующего слова, а почти решённое — ещё через слово и через два
+                for k in 1..=3 {
+                    let part = first_words(right, k);
+                    let Some(r) = sp.rank(ctx, word, part, ru)?.filter(|r| r.lm) else { break };
+                    let (w, p) = &r.items[0];
+                    if w != word && *p >= sp.threshold_for(r.in_dict, true) {
+                        (out, stage, conf) = (w.clone(), 1 + k, *p);
+                        break;
+                    }
+                    if w == word || *p < spell::FAR_MIN_P || part.len() == right.len() {
+                        break;
+                    }
                 }
             }
         }

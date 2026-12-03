@@ -67,6 +67,8 @@ struct Recheck {
     b: usize,
     word: String,
     ru: bool,
+    /// Сколько ещё раз проверять, если правка почти набрала порог.
+    tries: u8,
 }
 
 /// Варианты для слова a..b в буфере; text — что там сейчас на экране.
@@ -114,6 +116,8 @@ struct Worker {
     /// Что сейчас показывает окно: строки по тексту слова.
     shown: Vec<String>,
     recheck: Option<Recheck>,
+    /// Почти решённое слово постарше: ждёт, пока справа прибавится текст.
+    far: Option<Recheck>,
     /// Языковая модель грузится в фоне: сборка для NPU занимает десятки секунд.
     lm_loading: Option<Receiver<Result<Lm, String>>>,
     lm_failed: bool,
@@ -434,6 +438,10 @@ impl Worker {
     /// sim — буфер после правок этого шага.
     fn spell_recheck(&mut self, sim: &Buffer) -> Option<Checked> {
         let r = self.recheck.take()?;
+        self.recheck_of(&r, sim)
+    }
+
+    fn recheck_of(&mut self, r: &Recheck, sim: &Buffer) -> Option<Checked> {
         if self.layout_only {
             return None;
         }
@@ -460,7 +468,7 @@ impl Worker {
         Some(Checked {
             a: r.a,
             b: r.b,
-            word: r.word,
+            word: r.word.clone(),
             ranked: ranked.items,
             in_dict: ranked.in_dict,
             lm: true,
@@ -711,21 +719,43 @@ impl Worker {
             self.memory.hit(w, 1);
         }
         // предыдущее слово с текстом справа — на буфере, каким он станет после правок этого шага
-        let late = {
-            let mut sim = self.buf.clone();
-            if let Some(p) = &plan {
-                sim.apply(p.clone());
+        let mut sim = self.buf.clone();
+        if let Some(p) = &plan {
+            sim.apply(p.clone());
+        }
+        if let Some((a, b, new, _)) = &spell {
+            sim.replace_word(*a, *b, new);
+        }
+        let mut late = self.spell_recheck(&sim);
+        let mut late_fix = late.as_ref().and_then(|c| fix_of(c, thr_for(&self.speller, c)));
+        // почти решённое слово: ещё раз, когда справа стало больше текста
+        let near = |c: &Checked| c.ranked[0].0 != c.word && c.ranked[0].1 >= crate::spell::FAR_MIN_P;
+        let far = self.far.take();
+        if late_fix.is_some() {
+            self.far = far;
+        } else {
+            if let Some(mut f) = far
+                && let Some(c) = self.recheck_of(&f, &sim)
+            {
+                let fx = fix_of(&c, thr_for(&self.speller, &c));
+                if fx.is_some() {
+                    (late, late_fix) = (Some(c), fx);
+                } else if f.tries > 1 && near(&c) {
+                    f.tries -= 1;
+                    self.far = Some(f);
+                }
             }
-            if let Some((a, b, new, _)) = &spell {
-                sim.replace_word(*a, *b, new);
+            if self.far.is_none()
+                && late_fix.is_none()
+                && let Some(c) = late.as_ref().filter(|c| near(c))
+            {
+                self.far = Some(Recheck { a: c.a, b: c.b, word: c.word.clone(), ru: c.ru, tries: 2 });
             }
-            self.spell_recheck(&sim)
-        };
-        let late_fix = late.as_ref().and_then(|c| fix_of(c, thr_for(&self.speller, c)));
+        }
         let late_word = late.as_ref().filter(|c| c.in_dict).map(|c| c.word.clone());
         // оставленное слово проверим ещё раз после следующего
         self.recheck = match &checked {
-            Some(c) if spell.is_none() => Some(Recheck { a: c.a, b: c.b, word: c.word.clone(), ru: c.ru }),
+            Some(c) if spell.is_none() => Some(Recheck { a: c.a, b: c.b, word: c.word.clone(), ru: c.ru, tries: 0 }),
             _ => None,
         };
         // двухбуквенное («оп» → «по») на границе не трогаем: решит языковая модель по следующему слову
@@ -739,7 +769,7 @@ impl Worker {
                 && !self.lists.ignore.contains(&word)
                 && !self.lists.force.contains(&word)
             {
-                self.recheck = Some(Recheck { a, b, word, ru: true });
+                self.recheck = Some(Recheck { a, b, word, ru: true, tries: 0 });
             }
         }
         // слово после автоправки могло стать длиннее
@@ -764,6 +794,8 @@ impl Worker {
         fence();
         // всё, что прошло до флага, уже на экране
         let mut after = Vec::new();
+        // после проглоченного Enter/Tab: он до приложения не дошёл, правке не мешает
+        let mut held = Vec::new();
         let mut typed_more = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -775,6 +807,10 @@ impl Worker {
                     let _ = self.modifier(&k);
                 }
                 Event::Key(k) if k.up => {}
+                Event::Key(k) if after.is_empty() && held.is_empty() && k.boundary && k.hwnd == self.hwnd => {
+                    held.push(Event::Key(k));
+                }
+                ev if !held.is_empty() => held.push(ev),
                 Event::Key(k) if after.is_empty() && !k.boundary && k.hwnd == self.hwnd && !self.mods.command() => {
                     let ch = if k.vk == VK_SPACE.0 {
                         k.lay.map(|lay| Ch::new(SPACE, lay, ' '))
@@ -865,7 +901,7 @@ impl Worker {
                 self.add_offer(a, b, items);
             }
         }
-        for ev in after.into_iter().rev() {
+        for ev in after.into_iter().chain(held).rev() {
             pending.push_front(ev);
         }
     }
@@ -916,6 +952,7 @@ pub fn run(cfg: Config, rx: Receiver<Event>) {
         offers: Vec::new(),
         shown: Vec::new(),
         recheck: None,
+        far: None,
         lm_loading: None,
         lm_failed: false,
         lm_hold: false,

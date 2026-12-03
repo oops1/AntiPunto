@@ -28,22 +28,6 @@ use crate::stats::{Saver, Stats};
 use crate::tray::{READY, fence, set_status};
 use crate::{Config, input, lmstore, load_lm, load_model, load_speller, settings};
 
-#[derive(Default)]
-struct Mods {
-    ctrl_l: bool,
-    ctrl_r: bool,
-    alt_l: bool,
-    alt_r: bool,
-    win_l: bool,
-    win_r: bool,
-}
-
-impl Mods {
-    fn command(&self) -> bool {
-        self.ctrl_l || self.ctrl_r || self.alt_l || self.alt_r || self.win_l || self.win_r
-    }
-}
-
 /// Варианты ниже этой уверенности не показываем.
 const OFFER_MIN_P: f32 = 0.05;
 /// Для словарного слова варианты показываем только заметные.
@@ -97,7 +81,8 @@ struct Worker {
     /// Свои слова: словарные, набранные и оставленные пользователем.
     memory: Memory,
     buf: Buffer,
-    mods: Mods,
+    /// Правый Ctrl зажат: автоповтор не считается новым нажатием.
+    rctrl_down: bool,
     hwnd: isize,
     proc_name: String,
     excluded: bool,
@@ -164,7 +149,7 @@ impl Worker {
         let down = !k.up;
         let mut double = false;
         if k.vk == VK_RCONTROL.0 {
-            if down && !self.mods.ctrl_r {
+            if down && !self.rctrl_down {
                 self.rctrl_clean = true;
             } else if !down && self.rctrl_clean {
                 let now = Instant::now();
@@ -175,14 +160,8 @@ impl Worker {
             self.rctrl_clean = false;
             self.rctrl_tap = None;
         }
-        match VIRTUAL_KEY(k.vk) {
-            VK_LCONTROL => self.mods.ctrl_l = down,
-            VK_RCONTROL => self.mods.ctrl_r = down,
-            VK_LMENU => self.mods.alt_l = down,
-            VK_RMENU => self.mods.alt_r = down,
-            VK_LWIN => self.mods.win_l = down,
-            VK_RWIN => self.mods.win_r = down,
-            _ => {}
+        if k.vk == VK_RCONTROL.0 {
+            self.rctrl_down = down;
         }
         double
     }
@@ -261,7 +240,7 @@ impl Worker {
             }
             return;
         }
-        let Some(lay) = k.lay.filter(|_| !self.excluded && !self.mods.command()) else {
+        let Some(lay) = k.lay.filter(|_| !self.excluded && !k.command) else {
             self.buf.clear();
             self.undo = None;
             if k.boundary {
@@ -653,7 +632,7 @@ impl Worker {
         let lay = self.target_lay.or(k.lay);
         let printable =
             k.vk == VK_SPACE.0 || numpad_char(k.vk).is_some() || (!k.ext && KEYMAP.key_index(k.scan).is_some());
-        let Some(lay) = lay.filter(|_| printable && !self.excluded && !self.mods.command()) else {
+        let Some(lay) = lay.filter(|_| printable && !self.excluded && !k.command) else {
             input::tap(k.vk, k.scan, k.ext);
             if k.vk == VK_BACK.0 {
                 self.buf.pop();
@@ -796,6 +775,8 @@ impl Worker {
         let mut after = Vec::new();
         // после проглоченного Enter/Tab: он до приложения не дошёл, правке не мешает
         let mut held = Vec::new();
+        // ...а клавиша или щелчок после него дошли мимо буфера: правка стёрла бы не то
+        let mut dirty = false;
         let mut typed_more = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -810,8 +791,15 @@ impl Worker {
                 Event::Key(k) if after.is_empty() && held.is_empty() && k.boundary && k.hwnd == self.hwnd => {
                     held.push(Event::Key(k));
                 }
-                ev if !held.is_empty() => held.push(ev),
-                Event::Key(k) if after.is_empty() && !k.boundary && k.hwnd == self.hwnd && !self.mods.command() => {
+                ev if !held.is_empty() => {
+                    dirty |= match &ev {
+                        Event::Key(k) => !k.boundary,
+                        Event::Mouse | Event::Pick(_) => true,
+                        _ => false,
+                    };
+                    held.push(ev);
+                }
+                Event::Key(k) if after.is_empty() && !k.boundary && k.hwnd == self.hwnd && !k.command => {
                     let ch = if k.vk == VK_SPACE.0 {
                         k.lay.map(|lay| Ch::new(SPACE, lay, ' '))
                     } else {
@@ -828,7 +816,7 @@ impl Worker {
                 other => after.push(other),
             }
         }
-        if after.is_empty() {
+        if after.is_empty() && !dirty {
             let before = self.buf.clone();
             let old_lay = before.chars.iter().rev().find(|c| !KEYMAP.neutral(c.tok)).map_or(0, |c| c.lay);
             let mut first = usize::MAX;
@@ -937,7 +925,7 @@ pub fn run(cfg: Config, rx: Receiver<Event>) {
         lists,
         memory,
         buf: Buffer::default(),
-        mods: Mods::default(),
+        rctrl_down: false,
         hwnd: 0,
         proc_name: String::new(),
         excluded: false,

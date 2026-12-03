@@ -176,8 +176,6 @@ fn attach_lm(c: &Config, sp: &mut spell::Speller) {
     }
 }
 
-/// Решения клиента для файла «слово⇥слева⇥справа»: правка, стадия (1 — на границе слова, 2 — после следующего)
-/// и уверенность. Для сверки с расчётом (train/lm_client_eval.py).
 /// Начало строки по k-е слово включительно (с пробелом после него, если он есть).
 fn first_words(s: &str, k: usize) -> &str {
     let (mut words, mut inside) = (0, false);
@@ -198,6 +196,8 @@ fn first_words(s: &str, k: usize) -> &str {
     s
 }
 
+/// Решения клиента для файла «слово⇥слева⇥справа»: правка, стадия (1 — на границе слова,
+/// 2–4 — после одного, двух и трёх следующих слов) и уверенность. Для сверки с расчётом (train/lm_client_eval.py).
 fn ranktest(c: &Config, path: &str) -> Result<(), String> {
     let mut sp = load_speller(c)?;
     attach_lm(c, &mut sp);

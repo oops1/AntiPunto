@@ -550,6 +550,8 @@ impl Worker {
 
     /// Выбран вариант i (сквозной номер): заменить слово, хвост напечатать заново.
     fn pick(&mut self, i: usize) {
+        // выбор — решение пользователя: Backspace после него стирает букву, а не отменяет правку
+        UNDO_READY.store(false, SeqCst);
         let mut k = i;
         let Some(row) = self.offers.iter().position(|o| {
             let hit = k < o.items.len();
@@ -589,9 +591,9 @@ impl Worker {
                 }
                 let delta = self.buf.chars.len() as isize - before.chars.len() as isize;
                 self.shift_marks(o.a + 1, delta);
+                // вернуть выбор можно клавишей Pause
                 self.undo =
                     Some(Undo { before: before.clone(), text, old, old_lay: before.chars[o.a].lay, word: None });
-                UNDO_READY.store(true, SeqCst);
             } else {
                 self.buf.clear();
             }

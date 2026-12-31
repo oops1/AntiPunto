@@ -45,6 +45,17 @@ struct Checked {
     ru: bool,
 }
 
+/// Чем закончено слово.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    /// Пробел: правку видно, Backspace её отменяет.
+    Space,
+    /// Tab или Shift+Enter: текст остаётся на месте.
+    Line,
+    /// Enter: сообщение уходит.
+    Send,
+}
+
 /// Слово, оставленное на своей границе: языковая модель проверит его ещё раз по следующему слову.
 struct Recheck {
     a: usize,
@@ -260,12 +271,13 @@ impl Worker {
             VK_SPACE => {
                 self.buf.push(Ch::new(SPACE, lay, ' '));
                 if self.buf.word_just_ended() {
-                    self.correct(rx, pending, true);
+                    self.correct(rx, pending, Edge::Space);
                 }
             }
             VK_RETURN | VK_TAB if k.boundary => {
-                // после Enter сообщение уже ушло: варианты не к месту
-                self.correct(rx, pending, false);
+                // голый Enter отправляет сообщение; Shift+Enter и Tab — нет
+                let edge = if k.vk == VK_RETURN.0 && !k.shift { Edge::Send } else { Edge::Line };
+                self.correct(rx, pending, edge);
                 input::tap(k.vk, k.scan, k.ext);
                 self.buf.clear();
             }
@@ -665,11 +677,13 @@ impl Worker {
         input::type_text(&ch.render().to_string());
         self.buf.push(ch);
         if ch.tok == SPACE && self.buf.word_just_ended() {
-            self.correct(rx, pending, true);
+            self.correct(rx, pending, Edge::Space);
         }
     }
 
-    fn correct(&mut self, rx: &Receiver<Event>, pending: &mut VecDeque<Event>, offer_ok: bool) {
+    fn correct(&mut self, rx: &Receiver<Event>, pending: &mut VecDeque<Event>, edge: Edge) {
+        // после Enter и Tab варианты не к месту
+        let offer_ok = edge == Edge::Space;
         // пароль: не смотреть и не трогать
         if self.focus.is_password() {
             self.buf.clear();
@@ -708,12 +722,21 @@ impl Worker {
             let (w, p) = &c.ranked[0];
             (*w != c.word && *p >= thr).then(|| (c.a, c.b, w.clone(), *p))
         };
-        let thr_for =
+        let base_thr =
             |sp: &Option<Speller>, c: &Checked| sp.as_ref().map_or(f32::INFINITY, |s| s.threshold_for(c.in_dict, c.lm));
+        // сообщение уходит, отменить правку будет нельзя
+        let sending = edge == Edge::Send;
+        let thr_for = |sp: &Option<Speller>, c: &Checked| {
+            let t = base_thr(sp, c);
+            if sending { crate::spell::send_threshold(t, c.in_dict) } else { t }
+        };
         let spell = checked.as_ref().and_then(|c| fix_of(c, thr_for(&self.speller, c)));
         let dict_word = checked.as_ref().filter(|c| c.in_dict).map(|c| c.word.clone());
+        // слово оставлено правилом отправки, а не пользователем: своим не считать
+        let doubted = checked.as_ref().is_some_and(|c| fix_of(c, base_thr(&self.speller, c)).is_some());
         if let Some(w) = &dict_word
             && spell.is_none()
+            && !doubted
         {
             self.memory.hit(w, 1);
         }

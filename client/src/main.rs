@@ -14,6 +14,7 @@ mod memory;
 mod ov;
 mod popup;
 mod prefs;
+mod respace;
 mod settings;
 mod spell;
 mod stats;
@@ -94,6 +95,7 @@ fn config() -> (Config, Option<String>) {
             }
             "--spelltest" => selftest = args.next().map(|t| format!("\u{2}{t}")),
             "--ranktest" => selftest = args.next().map(|t| format!("\u{3}{t}")),
+            "--segtest" => selftest = args.next().map(|t| format!("\u{4}{t}")),
             "--popup-demo" => {
                 settings::load();
                 match args.next().as_deref() {
@@ -241,6 +243,84 @@ fn ranktest(c: &Config, path: &str) -> Result<(), String> {
         println!("{word}\t{out}\t{stage}\t{conf:.4}");
     }
     eprintln!("слов {n}, с языковой моделью {mixed}, в среднем {:?} на слово", t0.elapsed() / n.max(1));
+    Ok(())
+}
+
+/// Слово из одних русских букв; у последнего в окне допускаем знаки справа.
+fn ru_word(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(|c| matches!(c.to_lowercase().next(), Some('а'..='я' | 'ё')))
+}
+
+/// Окно, кончающееся словом n (с единицы); справа — следующее слово, если оно есть. true — спросили модель.
+fn seg_step(sp: &mut spell::Speller, stamp: &str, out: &mut Vec<String>, n: usize) -> Result<bool, String> {
+    if n == 0 {
+        return Ok(false);
+    }
+    let tok = out[n - 1].clone();
+    let core = tok.trim_end_matches(['.', ',', '!', '?', ';', ':', ')']);
+    if !ru_word(core) {
+        return Ok(false);
+    }
+    let mut a = n - 1;
+    while a > 0 && n - a < respace::WINDOW && ru_word(&out[a - 1]) {
+        a -= 1;
+    }
+    if n - a < 2 {
+        return Ok(false);
+    }
+    let send = n == out.len();
+    let right = if send { tok[core.len()..].to_string() } else { format!("{} {}", &tok[core.len()..], out[n]) };
+    let mut win: Vec<String> = out[a..n].to_vec();
+    win[n - a - 1] = core.to_string();
+    let left: String = out[..a].iter().flat_map(|w| w.chars().chain([' '])).collect();
+    let Some((best, p)) = sp.respace(&left, &win, &right, |_| false)? else { return Ok(false) };
+    let done = p >= if send { respace::SEND_P } else { respace::MIN_P };
+    let mark = match (done, send) {
+        (true, false) => "*",
+        (true, true) => "*E",
+        (false, true) => "E",
+        (false, false) => "",
+    };
+    println!("{stamp}\t{}\t{}\t{p:.4}\t{mark}", win.join(" "), best.join(" "));
+    if done {
+        let rest: Vec<String> = out.drain(a..).skip(n - a).collect();
+        out.extend(best);
+        if let Some(l) = out.last_mut() {
+            l.push_str(&tok[core.len()..]);
+        }
+        out.extend(rest);
+    }
+    Ok(true)
+}
+
+/// Пересборка пробелов по сообщениям «метка⇥текст»: что и с какой уверенностью поменяла бы программа.
+/// Как при наборе: границу решаем, когда набрано слово за ней, последнюю — на отправке (пометка E).
+fn segtest(c: &Config, path: &str) -> Result<(), String> {
+    let mut sp = load_speller(c)?;
+    attach_lm(c, &mut sp);
+    if sp.lm.is_none() {
+        return Err("нужна языковая модель".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let t0 = std::time::Instant::now();
+    let (mut words_n, mut asked) = (0u32, 0u32);
+    for line in text.lines() {
+        let (stamp, body) = line.split_once('\t').unwrap_or(("", line));
+        let mut out: Vec<String> = Vec::new();
+        let toks: Vec<&str> = body.split_whitespace().collect();
+        for (i, next) in toks.iter().enumerate() {
+            out.push(next.to_string());
+            words_n += 1;
+            // последнее слово решает отправка: сразу и строже
+            if i + 1 < toks.len() {
+                let n = out.len() - 1;
+                asked += seg_step(&mut sp, stamp, &mut out, n)? as u32;
+            }
+        }
+        let n = out.len();
+        asked += seg_step(&mut sp, stamp, &mut out, n)? as u32;
+    }
+    eprintln!("слов {words_n}, вопросов к языковой модели {asked}, всего {:?}", t0.elapsed());
     Ok(())
 }
 
@@ -402,6 +482,13 @@ fn main() {
     }
     if let Some(path) = st.as_deref().and_then(|t| t.strip_prefix('\u{3}')) {
         if let Err(e) = ranktest(&cfg, path) {
+            eprintln!("ошибка: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(path) = st.as_deref().and_then(|t| t.strip_prefix('\u{4}')) {
+        if let Err(e) = segtest(&cfg, path) {
             eprintln!("ошибка: {e}");
             std::process::exit(1);
         }

@@ -23,6 +23,7 @@ use crate::lm::Lm;
 use crate::memory::Memory;
 use crate::ov::Model;
 use crate::popup;
+use crate::respace;
 use crate::spell::Speller;
 use crate::stats::{Saver, Stats};
 use crate::tray::{READY, fence, set_status};
@@ -56,6 +57,16 @@ enum Edge {
     Send,
 }
 
+/// Пробел не на месте: что заменить в буфере и чем.
+struct Moved {
+    a: usize,
+    b: usize,
+    text: String,
+    p: f32,
+    /// Как было набрано: отмена это запомнит.
+    old: String,
+}
+
 /// Слово, оставленное на своей границе: языковая модель проверит его ещё раз по следующему слову.
 struct Recheck {
     a: usize,
@@ -82,6 +93,8 @@ struct Undo {
     old_lay: u8,
     /// Словарное слово, которое заменила орфография: отмена делает его своим.
     word: Option<String>,
+    /// Слова, где переставлен пробел: после отмены не трогать.
+    tail: Option<String>,
 }
 
 struct Worker {
@@ -114,6 +127,8 @@ struct Worker {
     recheck: Option<Recheck>,
     /// Почти решённое слово постарше: ждёт, пока справа прибавится текст.
     far: Option<Recheck>,
+    /// Перестановки пробела, отменённые пользователем.
+    kept: Vec<String>,
     /// Языковая модель грузится в фоне: сборка для NPU занимает десятки секунд.
     lm_loading: Option<Receiver<Result<Lm, String>>>,
     lm_failed: bool,
@@ -481,6 +496,46 @@ impl Worker {
         })
     }
 
+    /// Пробел не на месте в хвосте набора; laid — буфер после правки раскладки.
+    fn respace(&mut self, laid: &Buffer, edge: Edge) -> Option<Moved> {
+        if self.layout_only || !settings::SPELL.load(SeqCst) {
+            return None;
+        }
+        self.ensure_speller();
+        self.ensure_lm();
+        let sp = self.speller.as_mut().filter(|s| s.lm.is_some())?;
+        // после Enter и Tab следующего слова не будет
+        let now = edge != Edge::Space;
+        let t = laid.tail_words(respace::WINDOW, !now)?;
+        let lists = &self.lists;
+        let own = |w: &str| lists.ignore.contains(w) || lists.force.contains(w);
+        let (best, p) = sp.respace(&t.left, &t.words, &t.right, own).ok()??;
+        if self.cfg.debug {
+            println!("  пробелы: «{}» → «{}» {p:.2}", t.words.join(" "), best.join(" "));
+        }
+        if p < if now { respace::SEND_P } else { respace::MIN_P } {
+            return None;
+        }
+        // заменяем только изменившиеся слова
+        let head = t.words.iter().zip(&best).take_while(|(x, y)| x == y).count();
+        let back = t.words[head..].iter().rev().zip(best[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+        let len = |ws: &[String]| ws.iter().map(|w| w.chars().count() + 1).sum::<usize>();
+        let old = t.words[head..t.words.len() - back].join(" ");
+        if self.kept.contains(&old) {
+            return None;
+        }
+        let (a, b) = (t.a + len(&t.words[..head]), t.b - len(&t.words[t.words.len() - back..]));
+        Some(Moved { a, b, text: best[head..best.len() - back].join(" "), p, old })
+    }
+
+    /// Последнее слово складывается с соседом иначе: решит следующий шаг.
+    fn respace_open(&self, laid: &Buffer) -> bool {
+        let Some(sp) = self.speller.as_ref().filter(|s| s.lm.is_some()) else { return false };
+        let Some(t) = laid.tail_words(2, false) else { return false };
+        let own = |w: &str| self.lists.ignore.contains(w) || self.lists.force.contains(w);
+        !respace::variants(&sp.ru, &t.words, own).is_empty()
+    }
+
     /// Правка словом другой длины: сдвинуть всё, что помнит позиции правее неё.
     fn shift_marks(&mut self, from: usize, delta: isize) {
         for x in self.offers.iter_mut().filter(|x| x.a >= from) {
@@ -604,8 +659,14 @@ impl Worker {
                 let delta = self.buf.chars.len() as isize - before.chars.len() as isize;
                 self.shift_marks(o.a + 1, delta);
                 // вернуть выбор можно клавишей Pause
-                self.undo =
-                    Some(Undo { before: before.clone(), text, old, old_lay: before.chars[o.a].lay, word: None });
+                self.undo = Some(Undo {
+                    before: before.clone(),
+                    text,
+                    old,
+                    old_lay: before.chars[o.a].lay,
+                    word: None,
+                    tail: None,
+                });
             } else {
                 self.buf.clear();
             }
@@ -633,6 +694,7 @@ impl Worker {
                 if let Some(w) = &u.word {
                     self.memory.hit(w, crate::memory::SAFE);
                 }
+                self.kept.extend(u.tail);
                 if self.cfg.debug {
                     println!("отмена: «{}» → «{}»", u.text, u.old);
                 }
@@ -717,7 +779,18 @@ impl Worker {
                 return;
             }
         };
-        let checked = self.spell_check(plan.as_ref());
+        let mut laid = self.buf.clone();
+        if let Some(p) = &plan {
+            laid.apply(p.clone());
+        }
+        // пробел не на месте решаем раньше орфографии
+        let moved = self.respace(&laid, edge);
+        if moved.is_some() {
+            (self.recheck, self.far) = (None, None);
+        }
+        let checked = if moved.is_some() { None } else { self.spell_check(plan.as_ref()) };
+        // слово может быть куском соседнего: орфография подождёт
+        let wait = moved.is_none() && edge == Edge::Space && self.respace_open(&laid);
         let fix_of = |c: &Checked, thr: f32| {
             let (w, p) = &c.ranked[0];
             (*w != c.word && *p >= thr).then(|| (c.a, c.b, w.clone(), *p))
@@ -730,13 +803,14 @@ impl Worker {
             let t = base_thr(sp, c);
             if sending { crate::spell::send_threshold(t, c.in_dict) } else { t }
         };
-        let spell = checked.as_ref().and_then(|c| fix_of(c, thr_for(&self.speller, c)));
+        let spell = checked.as_ref().filter(|_| !wait).and_then(|c| fix_of(c, thr_for(&self.speller, c)));
         let dict_word = checked.as_ref().filter(|c| c.in_dict).map(|c| c.word.clone());
         // слово оставлено правилом отправки, а не пользователем: своим не считать
         let doubted = checked.as_ref().is_some_and(|c| fix_of(c, base_thr(&self.speller, c)).is_some());
         if let Some(w) = &dict_word
             && spell.is_none()
             && !doubted
+            && !wait
         {
             self.memory.hit(w, 1);
         }
@@ -781,7 +855,7 @@ impl Worker {
             _ => None,
         };
         // двухбуквенное («оп» → «по») на границе не трогаем: решит языковая модель по следующему слову
-        if checked.is_none() && self.speller.as_ref().is_some_and(|s| s.lm.is_some()) {
+        if checked.is_none() && moved.is_none() && self.speller.as_ref().is_some_and(|s| s.lm.is_some()) {
             let mut sim = self.buf.clone();
             if let Some(p) = &plan {
                 sim.apply(p.clone());
@@ -805,7 +879,7 @@ impl Worker {
         }
         let late_offer =
             late.filter(|_| offer_ok && late_fix.is_none()).map(|c| (c.a, c.b, Self::offer_items(&c, false)));
-        if plan.is_none() && spell.is_none() && late_fix.is_none() {
+        if plan.is_none() && spell.is_none() && late_fix.is_none() && moved.is_none() {
             for (a, b, items) in late_offer.into_iter().chain(offer) {
                 self.add_offer(a, b, items);
             }
@@ -894,6 +968,15 @@ impl Worker {
                     o.1 = (o.1 as isize + delta) as usize;
                 }
             }
+            if let Some(m) = &moved {
+                // варианты для этих слов устарели
+                self.offers.retain(|o| o.b <= m.a || o.a >= m.b);
+                if self.buf.replace_word(m.a, m.b, &m.text) {
+                    first = first.min(m.a);
+                    self.stats.spell_fixes += 1;
+                    self.shift_marks(m.b, m.text.chars().count() as isize - (m.b - m.a) as isize);
+                }
+            }
             if first < before.chars.len() {
                 let old: String = before.chars[first..].iter().map(Ch::render).collect();
                 let text: String = self.buf.chars[first..].iter().map(Ch::render).collect();
@@ -906,14 +989,16 @@ impl Worker {
                         let p = spell.as_ref().map_or(String::new(), |s| format!(" (орфография {:.2})", s.3));
                         let l =
                             late_fix.as_ref().map_or(String::new(), |s| format!(" (по следующему слову {:.2})", s.3));
-                        println!("«{old}» → «{text}»{p}{l}");
+                        let s = moved.as_ref().map_or(String::new(), |m| format!(" (пробелы {:.2})", m.p));
+                        println!("«{old}» → «{text}»{p}{l}{s}");
                     }
                     let word = match (&spell, &late_fix) {
                         (Some(_), _) => dict_word.clone(),
                         (None, Some(_)) => late_word.clone(),
                         _ => None,
                     };
-                    self.undo = Some(Undo { before, text, old, old_lay, word });
+                    let tail = moved.as_ref().map(|m| m.old.clone());
+                    self.undo = Some(Undo { before, text, old, old_lay, word, tail });
                     // Backspace отменяет, только если после правки ничего не набрано
                     if !typed_more {
                         UNDO_READY.store(true, SeqCst);
@@ -989,6 +1074,7 @@ pub fn run(cfg: Config, rx: Receiver<Event>) {
         shown: Vec::new(),
         recheck: None,
         far: None,
+        kept: Vec::new(),
         lm_loading: None,
         lm_failed: false,
         lm_hold: false,

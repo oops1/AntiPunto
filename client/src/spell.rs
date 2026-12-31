@@ -245,6 +245,15 @@ impl Dict {
         w.split(' ').map(|p| self.id(p).map_or(0, |i| self.freq[i as usize])).min().unwrap_or(0)
     }
 
+    /// Частота слова; 0 — не слово.
+    pub fn weight(&self, w: &str) -> u32 {
+        let mut it = w.chars();
+        match (it.next(), it.next()) {
+            (Some(c), None) if !self.single.contains(&c) => 0,
+            _ => self.id(w).map_or(0, |i| self.freq[i as usize]),
+        }
+    }
+
     fn part_ok(&self, w: &[char], f: u32, loose: bool) -> bool {
         match w.len() {
             1 => self.single.contains(&w[0]),
@@ -526,6 +535,48 @@ impl Speller {
         Ok(Some(Ranked { items, in_dict, lm: mixed }))
     }
 
+    /// Лучшая перестановка пробелов в хвосте и её вероятность.
+    /// Судит языковая модель; left кончается пробелом.
+    pub fn respace(
+        &mut self,
+        left: &str,
+        words: &[String],
+        right: &str,
+        own: impl Fn(&str) -> bool,
+    ) -> Result<Option<(Vec<String>, f32)>, String> {
+        let Some(lm) = self.lm.as_mut() else { return Ok(None) };
+        let vars = crate::respace::variants(&self.ru, words, own);
+        if vars.is_empty() {
+            return Ok(None);
+        }
+        // опечатка в слове объясняет хвост лучше пробела
+        let mut all: Vec<Vec<String>> = std::iter::once(words.to_vec()).chain(vars.iter().cloned()).collect();
+        for r in crate::respace::rivals(&self.ru, words) {
+            if all.len() < K && !all.contains(&r) {
+                all.push(r);
+            }
+        }
+        // слова, общие для всех вариантов, — в контекст
+        let same = (0..words.len()).take_while(|&i| all.iter().all(|v| v.get(i) == Some(&words[i]))).count();
+        let ctx: String = left.chars().chain(words[..same].iter().flat_map(|w| w.chars().chain([' ']))).collect();
+        let opts: Vec<String> = all.iter().map(|v| v[same..].join(" ")).collect();
+        let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+        match lm.score(&ctx, &refs, right) {
+            Ok(Some(sc)) => {
+                self.lm_errors = 0;
+                let p = softmax(&sc);
+                let best = (1..=vars.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(1);
+                Ok(Some((vars[best - 1].clone(), p[best])))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                self.lm_errors += 1;
+                self.lm_error = Some(e);
+                Ok(None)
+            }
+        }
+    }
+
     fn score(d: &Dict, model: &mut Model, ctx: &str, typed: &str, cands: &[String]) -> Result<Vec<f32>, String> {
         let mut x = vec![PAD; K * L];
         let t: Vec<char> = typed.chars().collect();
@@ -675,6 +726,39 @@ mod tests {
                 "{word}"
             );
         }
+    }
+
+    /// Пробел не на месте: буквы те же, судит языковая модель. Нужен OpenVINO, как выше.
+    #[test]
+    fn lm_moves_misplaced_space() {
+        let Some(ov) = std::env::var_os("ANTIPUNTO_OV").map(std::path::PathBuf::from) else {
+            eprintln!("пропуск: нет ANTIPUNTO_OV");
+            return;
+        };
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../models");
+        let cache = std::env::temp_dir().join("antipunto-test-ovcache");
+        let _ = std::fs::create_dir_all(&cache);
+        let model = Model::load_shaped(&ov, &models.join("spell.xml"), &["CPU"], &cache, &[K * L], K).unwrap();
+        let ru = Dict::load(&models.join("spell_ru.tsv"), true).unwrap();
+        let en = Dict::load(&models.join("spell_en.tsv"), false).unwrap();
+        let mut sp = Speller::new(ru, en, None, model, 0.70, 0.90);
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        // без языковой модели не судим
+        assert!(sp.respace("", &words("им огу"), " принять", |_| false).unwrap().is_none());
+        let dir = crate::lmstore::unpack_for_tests();
+        sp.lm = Some(Lm::load(&ov, &dir, &["CPU"], &cache).unwrap());
+        let mut fix = |left: &str, tail: &str, right: &str| {
+            let r = sp.respace(left, &words(tail), right, |_| false).unwrap();
+            r.filter(|(_, p)| *p >= crate::respace::MIN_P).map(|(v, _)| v.join(" "))
+        };
+        assert_eq!(fix("", "я еще им огу", " принять").as_deref(), Some("я еще и могу"));
+        assert_eq!(fix("будет работать на ", "обычно м", " режиме").as_deref(), Some("обычном"));
+        assert_eq!(fix("проверил напряжение ", "н а", " дросселях").as_deref(), Some("на"));
+        // предлог к слову не клеим, верный текст не трогаем
+        assert_eq!(fix("", "сохрани в", " память"), None);
+        assert_eq!(fix("я ", "при этом не", " делаю"), None);
+        // опечатка в слове — дело орфографии, а не пробела
+        assert_eq!(fix("если что, ", "или исам", " сделай"), None);
     }
 
     #[test]

@@ -161,6 +161,16 @@ struct Seen {
     done: bool,
 }
 
+/// Последние русские слова набора: окно для расстановки пробелов.
+pub struct Tail {
+    /// Начало первого слова и конец последнего.
+    pub a: usize,
+    pub b: usize,
+    pub words: Vec<String>,
+    pub left: String,
+    pub right: String,
+}
+
 #[derive(Default, Clone)]
 pub struct Buffer {
     pub chars: Vec<Ch>,
@@ -356,6 +366,42 @@ impl Buffer {
         Some((a + lead, b - trail, core, ctx, ru))
     }
 
+    /// До max последних русских слов через один пробел.
+    /// skip — самое последнее слово лишь контекст справа.
+    pub fn tail_words(&self, max: usize, skip: bool) -> Option<Tail> {
+        let mut end = self.chars.len();
+        while end > 0 && self.chars[end - 1].tok == SPACE {
+            end -= 1;
+        }
+        let spans = self.spans(end);
+        let n = spans.len().checked_sub(skip as usize).filter(|&n| n > 0)?;
+        let word = |a: usize, b: usize| -> Option<String> {
+            let ok = |c: &Ch| {
+                c.lay == crate::keymap::RU && matches!(c.render().to_lowercase().next(), Some('а'..='я' | 'ё'))
+            };
+            (a < b && self.chars[a..b].iter().all(ok)).then(|| self.chars[a..b].iter().map(Ch::render).collect())
+        };
+        let (la, lb) = spans[n - 1];
+        // знаки после последнего слова — уже текст справа
+        let trail = self.chars[la..lb].iter().rev().take_while(|c| ".,!?;:)".contains(c.render())).count();
+        let b = lb - trail;
+        let mut words = vec![word(la, b)?];
+        let mut a = la;
+        for &(pa, pb) in spans[..n - 1].iter().rev().take(max - 1) {
+            if pb + 1 != a {
+                break;
+            }
+            let Some(w) = word(pa, pb) else { break };
+            words.insert(0, w);
+            a = pa;
+        }
+        if words.len() < 2 {
+            return None;
+        }
+        let text = |r: std::ops::Range<usize>| self.chars[r].iter().map(Ch::render).collect::<String>();
+        Some(Tail { a, b, words, left: text(0..a), right: text(b..end) })
+    }
+
     /// Заменить символы [a, b) словом new в раскладке слова; слово больше не трогать.
     pub fn replace_word(&mut self, a: usize, b: usize, new: &str) -> bool {
         let lay = self.chars[a].lay;
@@ -450,6 +496,25 @@ mod tests {
         let fix = b.flip_last().unwrap();
         assert_eq!(fix.text, "руддщ  ");
         assert_eq!(fix.erase, 7);
+    }
+
+    #[test]
+    fn tail_of_russian_words() {
+        let b = typed("12 я еще им огу, принять ", RU);
+        // последнее слово — контекст справа
+        let t = b.tail_words(4, true).unwrap();
+        assert_eq!(t.words, ["я", "еще", "им", "огу"]);
+        assert_eq!((t.left.as_str(), t.right.as_str()), ("12 ", ", принять"));
+        assert_eq!(b.chars[t.a..t.b].iter().map(Ch::render).collect::<String>(), "я еще им огу");
+        // сразу: окно кончается последним словом
+        let t = typed("я еще им огу. ", RU).tail_words(2, false).unwrap();
+        assert_eq!((t.words.join(" ").as_str(), t.right.as_str()), ("им огу", "."));
+        // знак внутри окна его рвёт
+        assert!(b.tail_words(4, false).is_none());
+        // два пробела и чужие знаки рвут окно
+        assert!(typed("им  огу ", RU).tail_words(4, false).is_none());
+        assert_eq!(typed("а, им огу ", RU).tail_words(4, false).unwrap().words, ["им", "огу"]);
+        assert!(typed("hello ", EN).tail_words(4, false).is_none());
     }
 
     #[test]

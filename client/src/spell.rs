@@ -75,6 +75,13 @@ fn fnv(s: &[char]) -> u32 {
 const OWN_RU: &str = include_str!("jargon_ru.txt");
 /// Отложенную правку от этой уверенности стоит проверить ещё раз, когда справа прибавится текст.
 pub const FAR_MIN_P: f32 = 0.5;
+/// На Enter текст уходит без возможности отмены: правим только наверняка.
+pub const SEND_MIN_P: f32 = 0.99;
+
+/// Порог правки на Enter: словарное слово не трогаем вовсе.
+pub fn send_threshold(base: f32, in_dict: bool) -> f32 {
+    if in_dict { f32::INFINITY } else { base.max(SEND_MIN_P) }
+}
 
 /// Слово из списка жаргона («коммить», «запушь»): его не правим и вариантов не предлагаем.
 pub fn own(word: &str) -> bool {
@@ -617,6 +624,13 @@ mod tests {
         for w in ["кормить", "задча", "привет", "деа"] {
             assert!(!own(w), "{w}");
         }
+    }
+
+    #[test]
+    fn send_threshold_is_strict() {
+        assert_eq!(send_threshold(LM_THRESHOLD, false), SEND_MIN_P);
+        assert_eq!(send_threshold(1.0, false), 1.0);
+        assert!(send_threshold(LM_DICT_THRESHOLD, true).is_infinite());
     }
 
     #[test]

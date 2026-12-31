@@ -28,6 +28,75 @@ fn real_short_word(word: &[Ch]) -> bool {
     list.contains(&w.as_str())
 }
 
+/// Слово окна с буквами — для правила одной буквы.
+#[derive(Clone, Copy)]
+struct Word {
+    a: usize,
+    b: usize,
+    /// Раскладка на экране.
+    lay: u8,
+    /// Раскладка при наборе.
+    typed: u8,
+    /// Нужная раскладка, если слово просится перевернуть.
+    want: Option<u8>,
+    /// Одна буква: сама по себе не переворачивается.
+    single: bool,
+}
+
+/// Одна буква («d», «с») меняет раскладку только вместе с соседним словом.
+/// Соседи считаются по словам с буквами: число или тире между ними не мешают.
+fn with_neighbours(words: &[Word]) -> Vec<(usize, usize, u8)> {
+    let n = words.len();
+    // слева слово, набранное в нужной букве раскладке: раскладку сменили нарочно
+    let chosen = |i: usize| {
+        i > 0 && {
+            let l = &words[i - 1];
+            l.want.is_none() && l.lay == l.typed && Some(l.lay) == words[i].want
+        }
+    };
+    // буквы подряд после такой («точки x y z»): друг другу не опора
+    let mut run = vec![false; n];
+    for i in 0..n {
+        let w = &words[i];
+        let after = i > 0 && {
+            let l = &words[i - 1];
+            // оставленная буква в той же раскладке — тоже часть перечня
+            let kept = l.single && l.want.is_none() && l.lay == l.typed && l.typed == w.typed;
+            kept || (run[i - 1] && l.want == w.want)
+        };
+        run[i] = w.single && w.want.is_some() && (chosen(i) || after);
+    }
+    let mut flip: Vec<bool> = words.iter().map(|w| w.want.is_some() && !w.single).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            let w = &words[i];
+            if flip[i] || !w.single || w.want.is_none() || chosen(i) {
+                continue;
+            }
+            // сосед переворачивается туда же, либо это такая же буква
+            let with = |j: usize| {
+                let o = &words[j];
+                let ok = if o.single { !run[i] && (flip[j] || !run[j]) } else { flip[j] };
+                o.want == w.want && ok
+            };
+            // слово справа перевёрнуто раньше: буква набрана до него
+            let turned = |j: usize| {
+                let o = &words[j];
+                o.want.is_none() && o.lay != o.typed && Some(o.lay) == w.want
+            };
+            if (i > 0 && with(i - 1)) || (i + 1 < n && (with(i + 1) || turned(i + 1))) {
+                flip[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    words.iter().zip(flip).filter(|(_, f)| *f).filter_map(|(w, _)| w.want.map(|want| (w.a, w.b, want))).collect()
+}
+
 /// Слово для орфографии: (кавычки слева, знаки справа, русское ли).
 pub fn spell_core(text: &[char]) -> Option<(usize, usize, bool)> {
     spell_core_from(text, 3)
@@ -197,7 +266,8 @@ impl Buffer {
         let off = W - (end - s);
         let p = self.run(model, s, end)?;
 
-        let mut flips = Vec::new();
+        // слова окна, в которых есть буквы
+        let mut words = Vec::new();
         for (a, b) in self.spans(end) {
             if a < s {
                 continue;
@@ -230,10 +300,10 @@ impl Buffer {
             let keep = lists.ignore.contains(&shown)
                 || lists.force.contains(&shown)
                 || (!forced && n <= SHORT && real_short_word(&self.chars[a..b]));
-            if allowed && !keep && want != lay {
-                flips.push((a, b, want));
-            }
+            let want = (allowed && !keep && want != lay).then_some(want);
+            words.push(Word { a, b, lay, typed: self.chars[core].typed, want, single: n == 1 && !forced });
         }
+        let flips = with_neighbours(&words);
         Ok(flips.iter().map(|f| f.0).min().map(|first| Plan { flips, first, end }))
     }
 
@@ -387,6 +457,47 @@ mod tests {
         assert!(real_short_word(&typed("на", RU).chars));
         assert!(real_short_word(&typed("is", EN).chars));
         assert!(!real_short_word(&typed("yf", EN).chars));
+    }
+
+    /// Слова подряд: (раскладка при наборе, на экране, нужная, одна ли буква).
+    fn flipped(spec: &[(u8, u8, Option<u8>, bool)]) -> Vec<usize> {
+        let words: Vec<Word> = spec
+            .iter()
+            .enumerate()
+            .map(|(i, &(typed, lay, want, single))| Word { a: i * 10, b: i * 10 + 1, lay, typed, want, single })
+            .collect();
+        with_neighbours(&words).iter().map(|f| f.0 / 10).collect()
+    }
+
+    #[test]
+    fn single_letter_flips_only_with_neighbour() {
+        let letter = (EN, EN, Some(RU), true);
+        let word = (EN, EN, Some(RU), false);
+        let native = (RU, RU, None, false);
+        let turned = (EN, RU, None, false);
+        // «d»: буква одна — не трогать
+        assert!(flipped(&[letter]).is_empty());
+        // «z d rehct»: обе буквы уходят вместе со словом
+        assert_eq!(flipped(&[letter, letter, word]), vec![0, 1, 2]);
+        // «b z»: две буквы подряд поддерживают друг друга
+        assert_eq!(flipped(&[letter, letter]), vec![0, 1]);
+        // «d rehct», слово перевёрнуто раньше: буква идёт за ним
+        assert_eq!(flipped(&[letter, turned]), vec![0]);
+        // «курсе d»: после исправленного слова раскладка уже верная, букву набрали нарочно
+        assert!(flipped(&[turned, letter]).is_empty());
+        // «на диске d kt;bn»: перед буквой раскладку сменили — слово чиним, букву нет
+        assert_eq!(flipped(&[native, native, letter, word]), vec![3]);
+        // «отрезок b c», «точки x y z»: то же с несколькими буквами
+        assert!(flipped(&[native, letter, letter]).is_empty());
+        assert!(flipped(&[native, letter, letter, letter]).is_empty());
+        // первую букву модель не тронула — остальные всё равно перечень
+        assert!(flipped(&[native, (EN, EN, None, true), letter, letter]).is_empty());
+        // «на диске d b ghjdthm»: вторая буква уходит со своим словом, первая остаётся
+        assert_eq!(flipped(&[native, letter, letter, word]), vec![2, 3]);
+        // между буквой и перевёрнутым словом есть другое
+        assert_eq!(flipped(&[letter, (EN, EN, None, false), word]), vec![2]);
+        // сосед переворачивается в другую сторону — не опора
+        assert_eq!(flipped(&[(RU, RU, Some(EN), false), letter]), vec![0]);
     }
 
     #[test]
